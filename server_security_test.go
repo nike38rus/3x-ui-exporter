@@ -493,10 +493,8 @@ func TestServerTLS_HandshakeAndCiphers(t *testing.T) {
 		t.Errorf("expected non-empty modern cipher suites")
 	}
 
-	ts := httptest.NewUnstartedServer(testEchoHandler())
-	ts.TLS = tlsCfg
-	ts.StartTLS()
-	defer ts.Close()
+	baseURL, closeServer := startTLSServer(t, testEchoHandler(), tlsCfg)
+	defer closeServer()
 
 	rootPool := x509.NewCertPool()
 	rootPool.AppendCertsFromPEM(caPEM)
@@ -509,7 +507,7 @@ func TestServerTLS_HandshakeAndCiphers(t *testing.T) {
 			},
 		},
 	}
-	res, err := clientSecure.Get(ts.URL + "/metrics")
+	res, err := clientSecure.Get(baseURL + "/metrics")
 	if err != nil {
 		t.Fatalf("secure request failed: %v", err)
 	}
@@ -526,7 +524,7 @@ func TestServerTLS_HandshakeAndCiphers(t *testing.T) {
 			},
 		},
 	}
-	_, err = clientUntrusted.Get(ts.URL + "/metrics")
+	_, err = clientUntrusted.Get(baseURL + "/metrics")
 	if err == nil {
 		t.Fatal("expected certificate verification failure for untrusted client")
 	}
@@ -540,9 +538,124 @@ func TestServerTLS_HandshakeAndCiphers(t *testing.T) {
 			},
 		},
 	}
-	_, err = clientOldTLS.Get(ts.URL + "/metrics")
+	_, err = clientOldTLS.Get(baseURL + "/metrics")
 	if err == nil {
 		t.Fatal("expected handshake failure when client max version is TLS 1.1")
+	}
+}
+
+func startTLSServer(t *testing.T, handler http.Handler, tlsCfg *tls.Config) (string, func()) {
+	t.Helper()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+	if err != nil {
+		t.Fatalf("tls.Listen failed: %v", err)
+	}
+	srv := &http.Server{Handler: handler}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return "https://" + ln.Addr().String(), func() {
+		_ = srv.Close()
+	}
+}
+
+func TestServerTLS_CertificateReload(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	caCert, caKey, caPEM := createTestCert(t, true, nil, nil, "Reload Test CA", nil, nil)
+	_, key1, cert1PEM := createTestCert(t, false, caCert, caKey, "initial-cert", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	_, key2, cert2PEM := createTestCert(t, false, caCert, caKey, "reloaded-cert", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+
+	certFile := filepath.Join(tmpDir, "server.crt")
+	keyFile := filepath.Join(tmpDir, "server.key")
+	if err := os.WriteFile(certFile, cert1PEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, encodeKeyToPEM(t, key1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reloader, err := newCertReloader(certFile, keyFile)
+	if err != nil {
+		t.Fatalf("newCertReloader failed: %v", err)
+	}
+	if reloader.checkInterval != time.Minute {
+		t.Fatalf("checkInterval = %v, want %v", reloader.checkInterval, time.Minute)
+	}
+
+	fakeClock := time.Now()
+	var clockOffset atomic.Int64
+	reloader.now = func() time.Time {
+		return fakeClock.Add(time.Duration(clockOffset.Load()))
+	}
+	reloader.lastChecked = fakeClock
+
+	tlsCfg := &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: reloader.getCertificate,
+	}
+
+	baseURL, closeServer := startTLSServer(t, testEchoHandler(), tlsCfg)
+	defer closeServer()
+
+	rootPool := x509.NewCertPool()
+	rootPool.AppendCertsFromPEM(caPEM)
+
+	fetchPeerCN := func() string {
+		t.Helper()
+		client := &http.Client{
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+				TLSClientConfig: &tls.Config{
+					RootCAs: rootPool,
+				},
+			},
+		}
+		res, err := client.Get(baseURL + "/metrics")
+		if err != nil {
+			t.Fatalf("TLS request failed: %v", err)
+		}
+		defer res.Body.Close()
+		if res.TLS == nil || len(res.TLS.PeerCertificates) == 0 {
+			t.Fatal("missing peer certificate in TLS response")
+		}
+		return res.TLS.PeerCertificates[0].Subject.CommonName
+	}
+
+	if got := fetchPeerCN(); got != "initial-cert" {
+		t.Fatalf("initial CN = %q, want %q", got, "initial-cert")
+	}
+
+	// Corrupt cert update after checkInterval must keep serving the previous valid certificate.
+	clockOffset.Add(int64(time.Minute))
+	if err := os.WriteFile(certFile, []byte("not-a-pem-cert"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := fetchPeerCN(); got != "initial-cert" {
+		t.Fatalf("CN after corrupt cert = %q, want %q", got, "initial-cert")
+	}
+
+	// Mismatched cert/key (cert2 with key1) must keep serving the previous valid certificate.
+	clockOffset.Add(int64(time.Minute))
+	if err := os.WriteFile(certFile, cert2PEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := fetchPeerCN(); got != "initial-cert" {
+		t.Fatalf("CN after mismatched cert/key = %q, want %q", got, "initial-cert")
+	}
+
+	// Matching key2 written before checkInterval elapses must NOT reload yet.
+	if err := os.WriteFile(keyFile, encodeKeyToPEM(t, key2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := fetchPeerCN(); got != "initial-cert" {
+		t.Fatalf("CN before checkInterval = %q, want %q", got, "initial-cert")
+	}
+
+	// Once checkInterval elapses, the next handshake reads and reloads the new cert/key.
+	clockOffset.Add(int64(time.Minute))
+	if got := fetchPeerCN(); got != "reloaded-cert" {
+		t.Fatalf("CN after matching cert/key and checkInterval = %q, want %q", got, "reloaded-cert")
 	}
 }
 
@@ -603,10 +716,8 @@ func TestServerMutualTLS_mTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ts := httptest.NewUnstartedServer(authCfg.Wrap(testEchoHandler()))
-	ts.TLS = tlsCfg
-	ts.StartTLS()
-	defer ts.Close()
+	baseURL, closeServer := startTLSServer(t, authCfg.Wrap(testEchoHandler()), tlsCfg)
+	defer closeServer()
 
 	rootPool := x509.NewCertPool()
 	rootPool.AppendCertsFromPEM(caPEM)
@@ -619,7 +730,7 @@ func TestServerMutualTLS_mTLS(t *testing.T) {
 			},
 		},
 	}
-	_, err = clientNoCert.Get(ts.URL + "/metrics")
+	_, err = clientNoCert.Get(baseURL + "/metrics")
 	if err == nil {
 		t.Fatal("expected handshake failure when client certificate is missing")
 	}
@@ -633,7 +744,7 @@ func TestServerMutualTLS_mTLS(t *testing.T) {
 			},
 		},
 	}
-	_, err = clientUntrusted.Get(ts.URL + "/metrics")
+	_, err = clientUntrusted.Get(baseURL + "/metrics")
 	if err == nil {
 		t.Fatal("expected handshake failure with untrusted client certificate")
 	}
@@ -647,7 +758,7 @@ func TestServerMutualTLS_mTLS(t *testing.T) {
 			},
 		},
 	}
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/metrics", nil)
+	req, _ := http.NewRequest(http.MethodGet, baseURL+"/metrics", nil)
 	req.Header.Set("Authorization", "Bearer wrongtoken")
 	res, err := clientValidMTLS.Do(req)
 	if err != nil {
@@ -659,7 +770,7 @@ func TestServerMutualTLS_mTLS(t *testing.T) {
 	_ = res.Body.Close()
 
 	// Case D: Client with valid client cert AND valid Bearer Token -> 200 OK
-	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/metrics", nil)
+	req, _ = http.NewRequest(http.MethodGet, baseURL+"/metrics", nil)
 	req.Header.Set("Authorization", "Bearer supersecret")
 	res, err = clientValidMTLS.Do(req)
 	if err != nil {

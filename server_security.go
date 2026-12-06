@@ -7,9 +7,12 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"time"
 )
 
 // ServerAuthConfig configures inbound HTTP authentication for the exporter.
@@ -171,6 +174,99 @@ func (a *ServerAuthConfig) Wrap(next http.Handler) http.Handler {
 	})
 }
 
+const tlsCertCheckInterval = time.Minute
+
+func readTLSFileWithHash(path string) ([]byte, [32]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	return data, sha256.Sum256(data), nil
+}
+
+// certReloader caches a TLS certificate and reloads it from disk on handshake
+// when either the certificate or private key content changes, checking at most
+// once per checkInterval.
+type certReloader struct {
+	certFile      string
+	keyFile       string
+	checkInterval time.Duration
+	now           func() time.Time
+
+	mu          sync.RWMutex
+	cert        *tls.Certificate
+	certHash    [32]byte
+	keyHash     [32]byte
+	lastChecked time.Time
+}
+
+func newCertReloader(certFile, keyFile string) (*certReloader, error) {
+	certPEM, certHash, err := readTLSFileWithHash(certFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load TLS server certificate/key: %w", err)
+	}
+	keyPEM, keyHash, err := readTLSFileWithHash(keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load TLS server certificate/key: %w", err)
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load TLS server certificate/key: %w", err)
+	}
+	return &certReloader{
+		certFile:      certFile,
+		keyFile:       keyFile,
+		checkInterval: tlsCertCheckInterval,
+		now:           time.Now,
+		cert:          &cert,
+		certHash:      certHash,
+		keyHash:       keyHash,
+		lastChecked:   time.Now(),
+	}, nil
+}
+
+func (r *certReloader) getCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	now := r.now()
+
+	r.mu.RLock()
+	if r.checkInterval > 0 && now.Sub(r.lastChecked) < r.checkInterval {
+		cert := r.cert
+		r.mu.RUnlock()
+		return cert, nil
+	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.checkInterval > 0 && now.Sub(r.lastChecked) < r.checkInterval {
+		return r.cert, nil
+	}
+	r.lastChecked = now
+
+	certPEM, certHash, err1 := readTLSFileWithHash(r.certFile)
+	keyPEM, keyHash, err2 := readTLSFileWithHash(r.keyFile)
+	if err1 != nil || err2 != nil {
+		slog.Warn("failed to read TLS certificate/key during reload check, keeping previous certificate",
+			"cert_err", err1, "key_err", err2)
+		return r.cert, nil
+	}
+	if certHash == r.certHash && keyHash == r.keyHash {
+		return r.cert, nil
+	}
+
+	newCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		slog.Warn("failed to reload TLS certificate/key, keeping previous certificate", "error", err)
+		return r.cert, nil
+	}
+	r.cert = &newCert
+	r.certHash = certHash
+	r.keyHash = keyHash
+	slog.Info("reloaded TLS server certificate and key")
+	return r.cert, nil
+}
+
 // BuildTLSConfig constructs a secure tls.Config or returns nil if TLS is not enabled.
 func (t *ServerTLSConfig) BuildTLSConfig() (*tls.Config, error) {
 	if t == nil || (t.CertFile == "" && t.KeyFile == "" && t.ClientCAFile == "") {
@@ -187,14 +283,14 @@ func (t *ServerTLSConfig) BuildTLSConfig() (*tls.Config, error) {
 		return nil, errors.New("--web.tls-client-ca-file requires TLS server certificate and key")
 	}
 
-	cert, err := tls.LoadX509KeyPair(t.CertFile, t.KeyFile)
+	reloader, err := newCertReloader(t.CertFile, t.KeyFile)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load TLS server certificate/key: %w", err)
+		return nil, err
 	}
 
 	tlsCfg := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{cert},
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: reloader.getCertificate,
 		CipherSuites: []uint16{
 			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
