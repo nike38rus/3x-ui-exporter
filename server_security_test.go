@@ -912,6 +912,10 @@ func TestInstallScriptSecurityAndContracts(t *testing.T) {
 	)
 
 	archiveBytes, validSum := buildTestReleaseArchive(t, relVer)
+	installerBytes, err := os.ReadFile("install.sh")
+	if err != nil {
+		t.Fatalf("failed to read installer script: %v", err)
+	}
 	var serveCorrupt atomic.Bool
 
 	releaseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1025,6 +1029,27 @@ func TestInstallScriptSecurityAndContracts(t *testing.T) {
 		)
 		return binDir, cfgPath, unitPath, curlLogPath, env
 	}
+
+	t.Run("stdin help and sourcing do not trigger installer side effects", func(t *testing.T) {
+		cmd := exec.Command("bash", "-s", "--", "--help")
+		cmd.Stdin = bytes.NewReader(installerBytes)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("installer help via stdin failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "Usage:") || !strings.Contains(string(out), "Commands:") {
+			t.Fatalf("installer help via stdin did not print help:\n%s", string(out))
+		}
+
+		sourceCmd := exec.Command("bash", "-c", `source "$1"; printf 'source-only-ok\n'`, "test", "./install.sh")
+		sourceOut, err := sourceCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("sourcing installer failed: %v\n%s", err, string(sourceOut))
+		}
+		if got := string(sourceOut); got != "source-only-ok\n" {
+			t.Fatalf("sourcing installer ran main or printed unexpected output: %q", got)
+		}
+	})
 
 	t.Run("custom paths, checksum verification, and no bearer token leak in output or curl args", func(t *testing.T) {
 		serveCorrupt.Store(false)
@@ -1236,7 +1261,7 @@ func TestInstallScriptSecurityAndContracts(t *testing.T) {
 		serveCorrupt.Store(false)
 		metricsHealthy.Store(true)
 		metricsEmpty.Store(false)
-		binDir, _, _, _, env := setupStubs(t, true)
+		binDir, cfgPath, _, _, env := setupStubs(t, true)
 
 		// Install initial version
 		cmdInstall := exec.Command("bash", "./install.sh", "install",
@@ -1248,6 +1273,33 @@ func TestInstallScriptSecurityAndContracts(t *testing.T) {
 		cmdInstall.Env = env
 		if out, err := cmdInstall.CombinedOutput(); err != nil {
 			t.Fatalf("initial install failed: %v\n%s", err, string(out))
+		}
+		configBeforeUpdate, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("failed to read installed config: %v", err)
+		}
+
+		// Running the full installer from stdin must update the installed binary
+		// without replacing its configuration or invoking real host commands.
+		cmdStdinUpdate := exec.Command("bash", "-s", "--", "update", "-v", relVer)
+		cmdStdinUpdate.Env = env
+		cmdStdinUpdate.Stdin = bytes.NewReader(installerBytes)
+		if out, err := cmdStdinUpdate.CombinedOutput(); err != nil {
+			t.Fatalf("update via stdin failed: %v\n%s", err, string(out))
+		} else if !strings.Contains(string(out), "Update completed successfully!") {
+			t.Fatalf("stdin update did not complete the update operation:\n%s", out)
+		}
+		configAfterUpdate, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("failed to read config after stdin update: %v", err)
+		}
+		if !bytes.Equal(configAfterUpdate, configBeforeUpdate) {
+			t.Fatalf("stdin update changed config:\nbefore:\n%s\nafter:\n%s", configBeforeUpdate, configAfterUpdate)
+		}
+		binPath := filepath.Join(binDir, "3x-ui-exporter")
+		versionOut, err := exec.Command(binPath, "-version").CombinedOutput()
+		if err != nil || strings.TrimSpace(string(versionOut)) != relVer {
+			t.Fatalf("stdin update installed version %q, want %q (err=%v)", strings.TrimSpace(string(versionOut)), relVer, err)
 		}
 
 		// Verify config-tls outputs prometheus.yml snippet without leaking secret token
@@ -1269,7 +1321,6 @@ func TestInstallScriptSecurityAndContracts(t *testing.T) {
 		}
 
 		// Replace installed binary with a marker v1.3.0 binary before running a failing update
-		binPath := filepath.Join(binDir, "3x-ui-exporter")
 		oldScript := []byte("#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"-version\" ]]; then echo \"v1.3.0\"; fi\n")
 		if err := os.WriteFile(binPath, oldScript, 0o755); err != nil {
 			t.Fatal(err)

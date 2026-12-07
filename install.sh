@@ -1275,6 +1275,7 @@ main() {
   esac
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+# A script read from stdin has no BASH_SOURCE entry (curl | bash -s ...).
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
   main "$@"
 fi
