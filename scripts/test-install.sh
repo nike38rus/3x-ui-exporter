@@ -80,17 +80,36 @@ assert_contains "$timer_unit" 'PartOf=3x-ui-exporter.service'
 assert_contains "$timer_unit" 'OnUnitInactiveSec=1min'
 assert_contains "$TEST_CALLS" 'groupadd --system xui-exporter-tls'
 
-# systemd-analyze can return success even when a setting was ignored. Treat
-# diagnostics as failures too, so an invalid EnvironmentFile cannot slip through.
+# systemd-analyze searches its unit path for dependencies of the generated
+# units. Supply only the local units needed by this test so host units cannot
+# add unrelated diagnostics. Treat diagnostics as failures even when verify
+# exits successfully, so an invalid EnvironmentFile cannot slip through.
 if command -v systemd-analyze >/dev/null 2>&1; then
+  unit_dir="$(dirname "$SYSTEMD_PATH")"
+  for unit in sysinit.target basic.target shutdown.target network.target; do
+    cat > "$unit_dir/$unit" <<EOF
+[Unit]
+Description=Test stub for ${unit}
+DefaultDependencies=no
+EOF
+  done
   printf '#!/bin/sh\nexit 0\n' > "$BIN_PATH"
   chmod +x "$BIN_PATH"
   printf '[Service]\nExecStart=/bin/true\n' > "$(dirname "$SYSTEMD_PATH")/x-ui.service"
-  systemd-analyze verify "$SYSTEMD_PATH" "$sync_unit" "$timer_unit" > "$test_dir/verify.log" 2>&1
+  SYSTEMD_UNIT_PATH="$unit_dir" systemd-analyze verify "$SYSTEMD_PATH" "$sync_unit" "$timer_unit" > "$test_dir/verify.log" 2>&1
   if [[ -s "$test_dir/verify.log" ]]; then
     cat "$test_dir/verify.log" >&2
     exit 1
   fi
+
+  cp "$SYSTEMD_PATH" "$test_dir/valid.service"
+  sed 's|^EnvironmentFile=.*|EnvironmentFile=relative-invalid.env|' "$SYSTEMD_PATH" > "$test_dir/malformed.service"
+  cp "$test_dir/malformed.service" "$SYSTEMD_PATH"
+  if SYSTEMD_UNIT_PATH="$unit_dir" systemd-analyze verify "$SYSTEMD_PATH" "$sync_unit" "$timer_unit" > "$test_dir/malformed-verify.log" 2>&1 && [[ ! -s "$test_dir/malformed-verify.log" ]]; then
+    printf 'systemd-analyze accepted an invalid relative EnvironmentFile without diagnostics\n' >&2
+    exit 1
+  fi
+  mv "$test_dir/valid.service" "$SYSTEMD_PATH"
 fi
 
 # Rollback restores every unit byte-for-byte, including helper source paths.
