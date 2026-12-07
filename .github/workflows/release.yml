@@ -11,6 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   verify:
+    if: github.event.deleted != true
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -26,6 +27,7 @@ jobs:
           make licenses
           git diff --exit-code -- THIRD_PARTY_NOTICES.md third_party_licenses
   binaries:
+    if: github.event.deleted != true
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

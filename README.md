@@ -123,7 +123,7 @@ curl -sSL https://raw.githubusercontent.com/nike38rus/3x-ui-exporter/main/instal
 Pin a specific version or install the `edge` build from `main`:
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/nike38rus/3x-ui-exporter/main/install.sh | sudo bash -s update -v v1.7.5
+curl -sSL https://raw.githubusercontent.com/nike38rus/3x-ui-exporter/main/install.sh | sudo bash -s update -v v1.7.4
 ```
 
 ```sh
@@ -433,7 +433,7 @@ make test                       # Installer checks, uncached Go race tests, and 
 make build                      # Native binary -> bin/3x-ui-exporter
 make linux                      # Static Linux binaries (amd64, arm64)
 make licenses                   # Refresh THIRD_PARTY_NOTICES.md
-make release VERSION=v1.7.5     # Package release archives + checksums
+make release VERSION=v1.7.4     # Package release archives + checksums
 ```
 
 ---
