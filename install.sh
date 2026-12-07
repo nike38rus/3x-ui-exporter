@@ -11,6 +11,10 @@ BIN_NAME="3x-ui-exporter"
 BIN_PATH="${BIN_DIR}/${BIN_NAME}"
 CONFIG_PATH="${CONFIG_PATH:-/etc/3x-ui-exporter.env}"
 SYSTEMD_PATH="${SYSTEMD_PATH:-/etc/systemd/system/3x-ui-exporter.service}"
+TLS_SYNC_SERVICE="3x-ui-exporter-tls-sync.service"
+TLS_SYNC_TIMER="3x-ui-exporter-tls-sync.timer"
+TLS_GROUP="xui-exporter-tls"
+TLS_RUNTIME_DIR="/run/3x-ui-exporter-tls"
 
 # Terminal colors
 RED='\033[0;31m'
@@ -177,32 +181,213 @@ download_and_install_binary() {
   success "Binary installed: $(${BIN_PATH} -version 2>/dev/null || echo "$target_ver")"
 }
 
+systemd_quote() {
+  local value="$1"
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || abort "Newlines are not supported in systemd paths."
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//%/%%}"
+  printf '"%s"' "$value"
+}
+
+# LoadCredential and EnvironmentFile parse the entire value as a literal rather
+# than as an ExecStart word. Quotes/backslash escapes would become part of the
+# path; only systemd specifiers need escaping here.
+systemd_literal() {
+  local value="$1"
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || abort "Newlines are not supported in systemd paths."
+  printf '%s' "${value//%/%%}"
+}
+
+systemd_unit_is_masked() {
+  # systemd also treats empty regular units as masked. -ef covers relative or
+  # indirect links to /dev/null without opening the target for reading/writing.
+  [[ -L "$1" && "$1" -ef /dev/null ]] || [[ -f "$1" && ! -s "$1" ]]
+}
+
+# Never open/chmod an existing unit path: it may be a mask or another symlink.
+write_systemd_unit() {
+  local destination="$1" staged
+  if systemd_unit_is_masked "$destination"; then
+    warn "Preserving systemd mask at ${destination}."
+    cat >/dev/null
+    return 0
+  fi
+  if [[ -L "$destination" || -d "$destination" ]]; then
+    error "Refusing to replace non-regular systemd unit ${destination}; path has been preserved."
+    return 1
+  fi
+  staged="$(mktemp "${destination}.tmp.XXXXXX")" || return 1
+  if ! cat > "$staged" || ! chmod 644 "$staged" || ! mv -f "$staged" "$destination"; then
+    rm -f "$staged"
+    error "Failed to write systemd unit ${destination}."
+    return 1
+  fi
+}
+
+restore_systemd_unit() {
+  local source="$1" destination="$2" staged
+  if [[ -d "$destination" ]]; then
+    error "Refusing to restore a unit over directory ${destination}; backup has been preserved."
+    return 1
+  fi
+  staged="$(mktemp "${destination}.tmp.XXXXXX")" || return 1
+  # -P retains masks and dangling/relative links without reading their targets.
+  if ! cp -Pp "$source" "$staged" || ! mv -f "$staged" "$destination"; then
+    rm -f "$staged"
+    return 1
+  fi
+}
+
+check_required_unit_masks() {
+  local unit
+  for unit in "$SYSTEMD_PATH" "$(dirname "$SYSTEMD_PATH")/$TLS_SYNC_SERVICE"; do
+    if systemd_unit_is_masked "$unit"; then
+      error "Required service ${unit} is masked; unmask it explicitly before configuring or updating the exporter. No mask has been changed."
+      return 1
+    fi
+  done
+}
+
+tls_unit_exists() {
+  [[ -f "$(dirname "$SYSTEMD_PATH")/$1" || -L "$(dirname "$SYSTEMD_PATH")/$1" ]] ||
+    [[ "$(systemctl show --property=LoadState --value "$1" 2>/dev/null)" == loaded ]]
+}
+
+stop_tls_sync() {
+  local unit
+  for unit in "$TLS_SYNC_TIMER" "$TLS_SYNC_SERVICE"; do
+    if tls_unit_exists "$unit"; then
+      if ! systemctl stop "$unit"; then
+        error "Failed to stop ${unit}; TLS unit files and runtime keys have been preserved."
+        return 1
+      fi
+    fi
+  done
+}
+
+remove_tls_sync() {
+  stop_tls_sync || return 1
+  # clean requires an inactive unit, including after failed credential loading.
+  if tls_unit_exists "$TLS_SYNC_SERVICE"; then
+    local state
+    if ! state="$(systemctl show --property=ActiveState --value "$TLS_SYNC_SERVICE")"; then
+      error "Failed to inspect TLS helper state; unit files and runtime keys have been preserved."
+      return 1
+    fi
+    # A healthy inactive oneshot may already have been garbage-collected by
+    # systemd, in which case reset-failed reports 'not loaded'. Reset only failures.
+    if [[ "$state" == failed ]] && ! systemctl reset-failed "$TLS_SYNC_SERVICE"; then
+      error "Failed to reset TLS helper failure; unit files and runtime keys have been preserved."
+      return 1
+    fi
+    if ! systemctl clean --what=runtime "$TLS_SYNC_SERVICE"; then
+      error "Failed to clean TLS runtime keys in /run/3x-ui-exporter-tls; unit files have been preserved. Retry the operation after resolving the systemd error."
+      return 1
+    fi
+  fi
+  if [[ -e "$TLS_RUNTIME_DIR" || -L "$TLS_RUNTIME_DIR" ]]; then
+    error "TLS runtime keys remain in /run/3x-ui-exporter-tls; unit files have been preserved for cleanup."
+    return 1
+  fi
+  rm -f "$(dirname "$SYSTEMD_PATH")/$TLS_SYNC_SERVICE" "$(dirname "$SYSTEMD_PATH")/$TLS_SYNC_TIMER" || return 1
+}
+
+create_tls_sync() {
+  local cert_src="$1" key_src="$2"
+  local cert_credential key_credential
+  cert_credential="$(systemd_literal "tls-cert:$cert_src")" || return 1
+  key_credential="$(systemd_literal "tls-key:$key_src")" || return 1
+  if ! getent group "$TLS_GROUP" >/dev/null; then
+    groupadd --system "$TLS_GROUP"
+  fi
+
+  # Refresh credentials in a separate root oneshot. The network-facing exporter
+  # remains a DynamicUser with read-only access to these dedicated runtime copies.
+  write_systemd_unit "$(dirname "$SYSTEMD_PATH")/$TLS_SYNC_SERVICE" <<EOF || return 1
+[Unit]
+Description=Refresh TLS files for 3x-ui-exporter
+
+[Service]
+Type=oneshot
+User=root
+Group=${TLS_GROUP}
+LoadCredential=${cert_credential}
+LoadCredential=${key_credential}
+RuntimeDirectory=3x-ui-exporter-tls
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+# Stage both files before replacing either active file. Invalid/mismatched pairs
+# are rejected by the exporter's TLS reloader, which keeps the last valid pair.
+ExecStart=/usr/bin/install -m 0640 -o root -g ${TLS_GROUP} %d/tls-cert /run/3x-ui-exporter-tls/cert.new
+ExecStart=/usr/bin/install -m 0640 -o root -g ${TLS_GROUP} %d/tls-key /run/3x-ui-exporter-tls/key.new
+ExecStart=/usr/bin/mv -f /run/3x-ui-exporter-tls/cert.new /run/3x-ui-exporter-tls/cert
+ExecStart=/usr/bin/mv -f /run/3x-ui-exporter-tls/key.new /run/3x-ui-exporter-tls/key
+TimeoutStartSec=15s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+EOF
+
+  write_systemd_unit "$(dirname "$SYSTEMD_PATH")/$TLS_SYNC_TIMER" <<EOF || return 1
+[Unit]
+Description=Periodically refresh TLS files for 3x-ui-exporter
+PartOf=3x-ui-exporter.service
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=1s
+Unit=${TLS_SYNC_SERVICE}
+EOF
+}
+
 create_or_update_systemd() {
   info "Configuring systemd service at ${SYSTEMD_PATH}..."
 
-  local cred_lines=""
+  mkdir -p "$(dirname "$SYSTEMD_PATH")"
+  check_required_unit_masks || return 1
+  local tls_dependencies="" tls_access="" tls_args=""
   if [[ -f "$CONFIG_PATH" ]]; then
     local cert_src key_src
-    cert_src="$(grep -E '^TLS_CERT_SOURCE=' "$CONFIG_PATH" | head -n1 | cut -d= -f2- | tr -d '\"'\'' ' || true)"
-    key_src="$(grep -E '^TLS_KEY_SOURCE=' "$CONFIG_PATH" | head -n1 | cut -d= -f2- | tr -d '\"'\'' ' || true)"
+    cert_src="$(grep -E '^TLS_CERT_SOURCE=' "$CONFIG_PATH" | head -n1 | cut -d= -f2- || true)"
+    key_src="$(grep -E '^TLS_KEY_SOURCE=' "$CONFIG_PATH" | head -n1 | cut -d= -f2- || true)"
+    cert_src="${cert_src#\"}"
+    cert_src="${cert_src%\"}"
+    cert_src="${cert_src#\'}"
+    cert_src="${cert_src%\'}"
+    key_src="${key_src#\"}"
+    key_src="${key_src%\"}"
+    key_src="${key_src#\'}"
+    key_src="${key_src%\'}"
     if [[ -n "$cert_src" && -n "$key_src" ]]; then
-      cred_lines="$(printf '\n# Secure credential loading for DynamicUser\nLoadCredential=tls-cert:%s\nLoadCredential=tls-key:%s' "$cert_src" "$key_src")"
+      create_tls_sync "$cert_src" "$key_src" || return 1
+      tls_dependencies="$(printf '\nRequires=%s\nAfter=%s\nWants=%s' "$TLS_SYNC_SERVICE" "$TLS_SYNC_SERVICE" "$TLS_SYNC_TIMER")"
+      tls_access="$(printf '\nSupplementaryGroups=%s' "$TLS_GROUP")"
+      # CLI flags also migrate existing configs that still point at credentials.
+      # Keeping the config unchanged lets update rollback restore the old unit.
+      tls_args=" --web.tls-cert-file=/run/3x-ui-exporter-tls/cert --web.tls-key-file=/run/3x-ui-exporter-tls/key"
     fi
   fi
 
-  mkdir -p "$(dirname "$SYSTEMD_PATH")"
-  cat <<EOF > "$SYSTEMD_PATH"
+  if [[ -z "$tls_args" ]]; then
+    remove_tls_sync || return 1
+  fi
+  write_systemd_unit "$SYSTEMD_PATH" <<EOF || return 1
 [Unit]
 Description=3x-ui Prometheus Exporter
 Documentation=https://github.com/nike38rus/3x-ui-exporter
 After=network.target x-ui.service
-Wants=x-ui.service
+Wants=x-ui.service${tls_dependencies}
 
 [Service]
 Type=simple
-DynamicUser=yes
-EnvironmentFile=${CONFIG_PATH}
-ExecStart=${BIN_PATH}
+DynamicUser=yes${tls_access}
+EnvironmentFile=${CONFIG_PATH//%/%%}
+ExecStart=$(systemd_quote "$BIN_PATH")${tls_args}
 Restart=on-failure
 RestartSec=5s
 
@@ -210,13 +395,12 @@ RestartSec=5s
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-PrivateTmp=true${cred_lines}
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-  chmod 644 "$SYSTEMD_PATH"
   systemctl daemon-reload
 }
 
@@ -405,8 +589,8 @@ EOF
 # Inbound TLS & HTTP Authentication
 TLS_CERT_SOURCE=${tls_cert}
 TLS_KEY_SOURCE=${tls_key}
-WEB_TLS_CERT_FILE=/run/credentials/3x-ui-exporter.service/tls-cert
-WEB_TLS_KEY_FILE=/run/credentials/3x-ui-exporter.service/tls-key
+WEB_TLS_CERT_FILE=/run/3x-ui-exporter-tls/cert
+WEB_TLS_KEY_FILE=/run/3x-ui-exporter-tls/key
 EOF
     fi
 
@@ -548,6 +732,7 @@ verify_service_and_metrics() {
 }
 
 do_install() {
+  check_required_unit_masks || return 1
   local target_ver="${1:-}"
   local token="${2:-}"
   local url="${3:-}"
@@ -588,6 +773,7 @@ do_install() {
 }
 
 do_config_tls() {
+  check_required_unit_masks || return 1
   local tls_cert="${1:-${TLS_CERT:-${WEB_TLS_CERT_FILE:-}}}"
   local tls_key="${2:-${TLS_KEY:-${WEB_TLS_KEY_FILE:-}}}"
   local bearer_token="${3:-${BEARER_TOKEN:-${WEB_BEARER_TOKEN:-}}}"
@@ -685,8 +871,8 @@ do_config_tls() {
 # Inbound TLS & HTTP Authentication
 TLS_CERT_SOURCE=${tls_cert}
 TLS_KEY_SOURCE=${tls_key}
-WEB_TLS_CERT_FILE=/run/credentials/3x-ui-exporter.service/tls-cert
-WEB_TLS_KEY_FILE=/run/credentials/3x-ui-exporter.service/tls-key
+WEB_TLS_CERT_FILE=/run/3x-ui-exporter-tls/cert
+WEB_TLS_KEY_FILE=/run/3x-ui-exporter-tls/key
 WEB_BEARER_TOKEN=${bearer_token}
 WEB_AUTH_HEALTHZ=${auth_healthz}
 EOF
@@ -730,38 +916,72 @@ EOF
 }
 
 _UPDATE_BACKUP_BIN=""
-_UPDATE_BACKUP_UNIT=""
+_UPDATE_BACKUP_DIR=""
 _UPDATE_PREV_VER=""
 _UPDATE_OK=0
 
+backup_systemd_units() {
+  local unit
+  _UPDATE_BACKUP_DIR="$(mktemp -d "$(dirname "$SYSTEMD_PATH")/.3x-ui-exporter-backup.XXXXXX")" || return 1
+  # The manifest becomes valid only after every existing file has been saved.
+  for unit in "$(basename "$SYSTEMD_PATH")" "$TLS_SYNC_SERVICE" "$TLS_SYNC_TIMER"; do
+    if [[ -e "$(dirname "$SYSTEMD_PATH")/$unit" || -L "$(dirname "$SYSTEMD_PATH")/$unit" ]]; then
+      cp -Pp "$(dirname "$SYSTEMD_PATH")/$unit" "$_UPDATE_BACKUP_DIR/$unit" || return 1
+    fi
+  done
+  touch "$_UPDATE_BACKUP_DIR/complete" || return 1
+}
+
 rollback_update() {
-  set +e
   if [[ "${_UPDATE_OK:-0}" -eq 1 ]]; then
-    if [[ -n "${_UPDATE_BACKUP_BIN:-}" && -f "${_UPDATE_BACKUP_BIN}" ]]; then
-      rm -f "${_UPDATE_BACKUP_BIN}"
-    fi
-    if [[ -n "${_UPDATE_BACKUP_UNIT:-}" && -f "${_UPDATE_BACKUP_UNIT}" ]]; then
-      rm -f "${_UPDATE_BACKUP_UNIT}"
-    fi
+    [[ -z "${_UPDATE_BACKUP_BIN:-}" ]] || rm -f "$_UPDATE_BACKUP_BIN" || return 1
+    [[ -z "${_UPDATE_BACKUP_DIR:-}" ]] || rm -rf "$_UPDATE_BACKUP_DIR" || return 1
     return 0
   fi
 
-  if [[ -n "${_UPDATE_BACKUP_BIN:-}" && -f "${_UPDATE_BACKUP_BIN}" ]]; then
+  if [[ -n "${_UPDATE_BACKUP_BIN:-}" && -f "$_UPDATE_BACKUP_BIN" ]]; then
     warn "Rolling back to previous binary (${_UPDATE_PREV_VER:-unknown})..."
-    install -m 755 "${_UPDATE_BACKUP_BIN}" "$BIN_PATH" 2>/dev/null || cp -fp "${_UPDATE_BACKUP_BIN}" "$BIN_PATH" 2>/dev/null || true
-    rm -f "${_UPDATE_BACKUP_BIN}"
+    if ! install -m 755 "$_UPDATE_BACKUP_BIN" "$BIN_PATH"; then
+      error "Failed to restore binary; backup retained at ${_UPDATE_BACKUP_BIN}."
+      return 1
+    fi
   fi
 
-  if [[ -n "${_UPDATE_BACKUP_UNIT:-}" && -f "${_UPDATE_BACKUP_UNIT}" ]]; then
-    cp -p "${_UPDATE_BACKUP_UNIT}" "$SYSTEMD_PATH" 2>/dev/null || true
-    rm -f "${_UPDATE_BACKUP_UNIT}"
-    systemctl daemon-reload 2>/dev/null || true
+  if [[ -n "${_UPDATE_BACKUP_DIR:-}" && -f "$_UPDATE_BACKUP_DIR/complete" ]]; then
+    # Stop the new helper before restoring its source paths or removing its units.
+    stop_tls_sync || return 1
+    if [[ ! -e "$_UPDATE_BACKUP_DIR/$TLS_SYNC_SERVICE" && ! -L "$_UPDATE_BACKUP_DIR/$TLS_SYNC_SERVICE" ]]; then
+      remove_tls_sync || return 1
+    fi
+    local unit destination
+    for unit in "$(basename "$SYSTEMD_PATH")" "$TLS_SYNC_SERVICE" "$TLS_SYNC_TIMER"; do
+      destination="$(dirname "$SYSTEMD_PATH")/$unit"
+      if [[ -e "$_UPDATE_BACKUP_DIR/$unit" || -L "$_UPDATE_BACKUP_DIR/$unit" ]]; then
+        if ! restore_systemd_unit "$_UPDATE_BACKUP_DIR/$unit" "$destination"; then
+          error "Failed to restore ${unit}; backup retained at ${_UPDATE_BACKUP_DIR}."
+          return 1
+        fi
+      elif ! rm -f "$destination"; then
+        error "Failed to remove newly created ${unit}; backup retained at ${_UPDATE_BACKUP_DIR}."
+        return 1
+      fi
+    done
+    systemctl daemon-reload || return 1
   fi
 
-  systemctl restart 3x-ui-exporter 2>/dev/null || true
+  if systemd_unit_is_masked "$SYSTEMD_PATH" ||
+     systemd_unit_is_masked "$(dirname "$SYSTEMD_PATH")/$TLS_SYNC_SERVICE"; then
+    warn "Restored masked services; preserving masks without restarting the exporter."
+  elif ! systemctl restart 3x-ui-exporter; then
+    error "Failed to restart the restored exporter; update backups have been preserved."
+    return 1
+  fi
+  [[ -z "${_UPDATE_BACKUP_BIN:-}" ]] || rm -f "$_UPDATE_BACKUP_BIN" || return 1
+  [[ -z "${_UPDATE_BACKUP_DIR:-}" ]] || rm -rf "$_UPDATE_BACKUP_DIR" || return 1
 }
 
 do_update() {
+  check_required_unit_masks || return 1
   local target_ver="${1:-}"
   local arch
   arch="$(detect_arch)"
@@ -787,13 +1007,10 @@ do_update() {
   fi
 
   _UPDATE_BACKUP_BIN="${BIN_PATH}.bak.$$"
-  _UPDATE_BACKUP_UNIT=""
+  _UPDATE_BACKUP_DIR=""
   _UPDATE_OK=0
+  backup_systemd_units
   cp -p "$BIN_PATH" "$_UPDATE_BACKUP_BIN"
-  if [[ -f "$SYSTEMD_PATH" ]]; then
-    _UPDATE_BACKUP_UNIT="${SYSTEMD_PATH}.bak.$$"
-    cp -p "$SYSTEMD_PATH" "$_UPDATE_BACKUP_UNIT"
-  fi
   trap 'rollback_update' EXIT
 
   download_and_install_binary "$target_ver" "$arch"
@@ -829,13 +1046,18 @@ do_uninstall() {
 
   if systemctl is-active --quiet 3x-ui-exporter 2>/dev/null; then
     info "Stopping service..."
-    systemctl stop 3x-ui-exporter || true
+    if ! systemctl stop 3x-ui-exporter; then
+      error "Failed to stop the exporter; installation and TLS keys have been preserved."
+      return 1
+    fi
   fi
 
   if systemctl is-enabled --quiet 3x-ui-exporter 2>/dev/null; then
     info "Disabling service..."
     systemctl disable 3x-ui-exporter || true
   fi
+
+  remove_tls_sync || return 1
 
   if [[ -f "$SYSTEMD_PATH" ]]; then
     info "Removing ${SYSTEMD_PATH}..."
@@ -909,7 +1131,7 @@ Commands:
   restart      Restart the systemd service
 
 Options:
-  -v, --version <tag>      Target release version (e.g. v1.7.3, edge, default: latest)
+  -v, --version <tag>      Target release version (e.g. v1.7.4, edge, default: latest)
   -t, --token <token>      3x-ui API Bearer Token (requires Administrator scope)
   -u, --url <url>          3x-ui Panel URL (default: http://127.0.0.1:2053)
   -l, --listen <addr>      Metrics listen address (default: :9108)
@@ -1053,4 +1275,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

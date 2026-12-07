@@ -982,6 +982,15 @@ func TestInstallScriptSecurityAndContracts(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(fakeBin, "sleep"), []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		// Group management must never reach the test host, even when tests run as root.
+		for name, script := range map[string]string{
+			"getent":   "#!/bin/sh\nexit 1\n",
+			"groupadd": "#!/bin/sh\nexit 0\n",
+		} {
+			if err := os.WriteFile(filepath.Join(fakeBin, name), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
 		curlLogPath := filepath.Join(dir, "curl_args.log")
 		curlWrapper := fmt.Sprintf("#!/usr/bin/env bash\nprintf '%%s\\n' \"$*\" >> %q\nexec %q \"$@\"\n", curlLogPath, realCurl)
 		if err := os.WriteFile(filepath.Join(fakeBin, "curl"), []byte(curlWrapper), 0o755); err != nil {
@@ -1048,7 +1057,7 @@ func TestInstallScriptSecurityAndContracts(t *testing.T) {
 			t.Fatalf("failed to read systemd unit: %v", err)
 		}
 		unitContent := string(unitBytes)
-		expectedExec := "ExecStart=" + filepath.Join(binDir, "3x-ui-exporter")
+		expectedExec := "ExecStart=\"" + filepath.Join(binDir, "3x-ui-exporter") + "\" --web.tls-cert-file=/run/3x-ui-exporter-tls/cert --web.tls-key-file=/run/3x-ui-exporter-tls/key"
 		expectedEnv := "EnvironmentFile=" + cfgPath
 		if !strings.Contains(unitContent, expectedExec) {
 			t.Errorf("systemd unit missing %q:\n%s", expectedExec, unitContent)

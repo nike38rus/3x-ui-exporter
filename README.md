@@ -99,7 +99,7 @@ services:
 
 ### Systemd Installer
 
-For standalone Linux hosts (`amd64` / `arm64`), [install.sh](install.sh) installs the binary to `/usr/local/bin/3x-ui-exporter`, creates `/etc/3x-ui-exporter.env` (`0600`), configures a sandboxed `DynamicUser` systemd unit (with `LoadCredential` for root-owned TLS keys), and runs a 3-source self-test:
+For standalone Linux hosts (`amd64` / `arm64`), [install.sh](install.sh) installs the binary to `/usr/local/bin/3x-ui-exporter`, creates `/etc/3x-ui-exporter.env` (`0600`), configures a sandboxed `DynamicUser` systemd unit with automatic TLS file synchronization, and runs a 3-source self-test:
 
 Interactive install:
 
@@ -123,7 +123,7 @@ curl -sSL https://raw.githubusercontent.com/nike38rus/3x-ui-exporter/main/instal
 Pin a specific version or install the `edge` build from `main`:
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/nike38rus/3x-ui-exporter/main/install.sh | sudo bash -s update -v v1.7.3
+curl -sSL https://raw.githubusercontent.com/nike38rus/3x-ui-exporter/main/install.sh | sudo bash -s update -v v1.7.4
 ```
 
 ```sh
@@ -224,7 +224,7 @@ CLI flags take precedence over environment variables.
 
 Built-in HTTPS and auth remove the need for a reverse proxy when scraping over untrusted networks:
 - **TLS 1.2+ & AEAD ciphers only** (ECDHE + AES-GCM / ChaCha20-Poly1305; legacy ciphers disabled) with optional **mTLS** (`--web.tls-client-ca-file`).
-- **Automatic cert/key reload:** server certificate and key files are checked via SHA-256 on new TLS handshakes (throttled to once per minute); on partial/invalid updates, the previous valid certificate is kept. *(Note: systemd `LoadCredential` snapshots files at unit start, requiring `systemctl restart` on rotation.)*
+- **Automatic cert/key reload:** server certificate and key files are checked via SHA-256 on new TLS handshakes (throttled to once per minute); on partial/invalid updates, the previous valid certificate is kept. The installer also supports rotation under systemd without restarting the exporter; see [systemd TLS rotation](examples/security/README.md#systemd-tls-rotation).
 - **Constant-time auth & anti-fingerprinting:** SHA-256 + `subtle.ConstantTimeCompare` for Basic/Bearer auth; unauthenticated responses and `/healthz` never reveal 3x-ui/Xray identity.
 - **Secret files (`*-file`):** UTF-8 plain text (`0600` recommended), leading/trailing whitespace and `\r`/`\n` trimmed at startup. See [`examples/security/README.md`](examples/security/README.md) for Docker Secrets, Kubernetes Secrets, and systemd `LoadCredential`.
 
@@ -433,7 +433,7 @@ make test                       # go test -race ./... && go vet ./...
 make build                      # Native binary -> bin/3x-ui-exporter
 make linux                      # Static Linux binaries (amd64, arm64)
 make licenses                   # Refresh THIRD_PARTY_NOTICES.md
-make release VERSION=v1.7.3     # Package release archives + checksums
+make release VERSION=v1.7.4     # Package release archives + checksums
 ```
 
 ---

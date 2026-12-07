@@ -81,7 +81,9 @@ jobs:
           python3 -m json.tool grafana-3x-ui.classic.json >/dev/null
           python3 -m json.tool grafana-3x-ui.v2.json >/dev/null
       - name: Validate shell scripts
-        run: bash -n install.sh
+        run: |
+          bash -n install.sh
+          bash -n scripts/test-install.sh
       - name: Scan Git history for secrets
         run: >-
           docker run --rm -v "$PWD:/repo:ro"

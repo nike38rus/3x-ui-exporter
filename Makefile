@@ -7,7 +7,8 @@ prepare:
 download: prepare
 	go mod download
 test: prepare
-	go test -race ./...
+	bash scripts/test-install.sh
+	go test -count=1 -race ./...
 	go vet ./...
 build: prepare
 	go build -trimpath -ldflags="$(LDFLAGS)" -o bin/3x-ui-exporter .
