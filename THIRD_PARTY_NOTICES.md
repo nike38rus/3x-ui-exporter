@@ -161,15 +161,15 @@ Unmodified Xray source is available under MPL-2.0 at its exact archive link.
 - [LICENSE](third_party_licenses/golang.org__x__text__LICENSE)
 - [PATENTS](third_party_licenses/golang.org__x__text__PATENTS)
 
-## google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1
+## google.golang.org/genproto/googleapis/rpc v0.0.0-20260921155816-b14227669459
 
-[Exact source archive](https://proxy.golang.org/google.golang.org/genproto/googleapis/rpc/@v/v0.0.0-20260817212433-ac3dfec99bb1.zip)
+[Exact source archive](https://proxy.golang.org/google.golang.org/genproto/googleapis/rpc/@v/v0.0.0-20260921155816-b14227669459.zip)
 
 - [LICENSE](third_party_licenses/google.golang.org__genproto__googleapis__rpc__LICENSE)
 
-## google.golang.org/grpc v1.85.0
+## google.golang.org/grpc v1.86.0
 
-[Exact source archive](https://proxy.golang.org/google.golang.org/grpc/@v/v1.85.0.zip)
+[Exact source archive](https://proxy.golang.org/google.golang.org/grpc/@v/v1.86.0.zip)
 
 - [AUTHORS](third_party_licenses/google.golang.org__grpc__AUTHORS)
 - [LICENSE](third_party_licenses/google.golang.org__grpc__LICENSE)
